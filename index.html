@@ -782,7 +782,7 @@
     </div>
 </div>
 <input type="file" id="drive-file-input" multiple style="display:none;" onchange="window.driveOnFiles(this)">
-<input type="file" id="arc-file-input" accept=".json,application/json" style="display:none;" onchange="window.arcOnUpload(this)">
+<input type="file" id="arc-file-input" multiple accept=".json,.gz,application/json,application/gzip" style="display:none;" onchange="window.arcOnUpload(this)">
 
 <!-- 云盘预览（图片/音频/视频） -->
 <div id="drive-preview" class="drive-preview" onclick="if(event.target===this)window.closeDrivePreview()">

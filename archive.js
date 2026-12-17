@@ -1,5 +1,5 @@
 /* ============================================================
- * 微信消息存档（3.7.53）
+  * 微信消息存档（3.7.66）
  * ------------------------------------------------------------
  * 不读网站自己的 messages 表。数据来源是用户上传到云盘（私有桶
  * cloud_drive）的「微信聊天导出 JSON」，像微信 PC 一样按会话查看。
@@ -18,12 +18,109 @@
   'use strict';
 
   var A = null;
+  var ALL_FILES = [];        // 云盘全部文件（用于定位同目录的媒体包文件）
   var SOURCES = [];          // 云盘里的 .json 文件 [{name, path, size, created_at}]
   var currentPath = '';      // 当前选中的存档文件路径
   var data = null;           // 解析后的 JSON
   var chatList = [];         // [{username, name, count, last_at, last_msg}]
   var currentChat = '';
   var myWxid = '';
+
+  /* ---------------- 媒体包（本地图片/表情） ----------------
+   * 云盘里可以额外放一套「媒体包」：media_index.json（明文 JSON）
+   * + media_shard_00.json.gz、media_shard_01.json.gz …（gzip 的 JSON，
+   * 每个分片形如 {md5:{e:扩展名,d:base64}}）。媒体包是可选的：
+   * 索引缺失或分片加载失败都退回 CDN / 占位文字，不影响聊天阅读。 */
+  var MEDIA_INDEX = null;        // media_index.json 解析结果 {shards, items}
+  var MEDIA_SHARDS = {};         // 已解码分片 {分片号: {md5:{e,d}}}
+  var MEDIA_SHARD_PENDING = {};  // 正在加载的分片 Promise
+  var MEDIA_BASE = '';           // 当前存档所在目录（object_path 前缀）
+
+  function dirOf(p) {
+    var s = String(p || '');
+    var i = s.lastIndexOf('/');
+    return i < 0 ? '' : s.slice(0, i + 1);
+  }
+  function shardFileName(idx) {
+    var n = String(idx);
+    while (n.length < 2) n = '0' + n;
+    return 'media_shard_' + n + '.json.gz';
+  }
+  // 云盘清单里找同目录同名文件（服务端若给文件名加前缀也能对上）
+  function findDriveFile(dir, fileName) {
+    for (var i = 0; i < ALL_FILES.length; i++) {
+      var f = ALL_FILES[i];
+      if (String(f.file_name) === fileName && dirOf(f.object_path) === dir) return f.object_path;
+    }
+    return '';
+  }
+  function mediaIndexPath() {
+    return findDriveFile(MEDIA_BASE, 'media_index.json') || (MEDIA_BASE + 'media_index.json');
+  }
+  function mediaShardPath(idx) {
+    var fn = shardFileName(idx);
+    return findDriveFile(MEDIA_BASE, fn) || (MEDIA_BASE + fn);
+  }
+  function mimeOfExt(ext) {
+    var e = String(ext || '').toLowerCase();
+    if (e === 'jpg' || e === 'jpeg') return 'image/jpeg';
+    if (e === 'png') return 'image/png';
+    if (e === 'gif') return 'image/gif';
+    if (e === 'webp') return 'image/webp';
+    if (e === 'bmp') return 'image/bmp';
+    return '';                       // wxgf 等容器格式不是可直接显示的图片
+  }
+  function mediaEntry(md5) {
+    if (!MEDIA_INDEX || !MEDIA_INDEX.items) return null;
+    var it = MEDIA_INDEX.items[String(md5 || '')];
+    return (it && typeof it === 'object') ? it : null;
+  }
+  function mediaExt(md5) {
+    var e = mediaEntry(md5);
+    return e ? String(e.e || '').toLowerCase() : '';
+  }
+  // 走和存档一样的下载通道（drive-download + 签名 URL），按魔数自动判断 gzip
+  async function fetchDriveText(path) {
+    var r = await act('drive-download', { paths: [path] });
+    var u = r && r.urls && r.urls[path];
+    if (!u) throw new Error('下载地址获取失败');
+    var buf = await fetchArchiveBlob(u);
+    if (buf[0] === 0x1f && buf[1] === 0x8b) {
+      if (typeof DecompressionStream === 'undefined') throw new Error('浏览器太旧不支持解压，请用新版 Chrome/Edge');
+      var stream = new Blob([buf]).stream().pipeThrough(new DecompressionStream('gzip'));
+      return await new Response(stream).text();
+    }
+    return new TextDecoder().decode(buf);
+  }
+  // 分片懒加载：第一次用到才下载，下载后缓存住
+  function loadShard(idx) {
+    var key = String(idx);
+    if (MEDIA_SHARDS[key]) return Promise.resolve(MEDIA_SHARDS[key]);
+    if (MEDIA_SHARD_PENDING[key]) return MEDIA_SHARD_PENDING[key];
+    var p = fetchDriveText(mediaShardPath(idx)).then(function (txt) {
+      var j = JSON.parse(txt);
+      MEDIA_SHARDS[key] = (j && typeof j === 'object') ? j : {};
+      delete MEDIA_SHARD_PENDING[key];
+      return MEDIA_SHARDS[key];
+    }).catch(function (e) {
+      delete MEDIA_SHARD_PENDING[key];
+      throw e;
+    });
+    MEDIA_SHARD_PENDING[key] = p;
+    return p;
+  }
+  // 载入索引（可选，失败不影响阅读）；索引到位后重绘一次，让本地媒体生效
+  async function loadMediaIndex() {
+    if (!MEDIA_BASE) return;
+    try {
+      var j = JSON.parse(await fetchDriveText(mediaIndexPath()));
+      if (!j || !j.items) throw new Error('索引格式不对');
+      MEDIA_INDEX = j;
+    } catch (e) {
+      MEDIA_INDEX = null;
+    }
+    if (currentChat && data) openChat(currentChat);
+  }
 
   function byId(id) { return document.getElementById(id); }
   function client() { if (!A && typeof supabaseClient !== 'undefined') A = supabaseClient; return A; }
@@ -124,7 +221,9 @@
     if (!sel) return;
     try {
       var r = await act('drive-list', {});
-      SOURCES = (r.files || []).filter(function (f) {
+      ALL_FILES = r.files || [];
+      SOURCES = ALL_FILES.filter(function (f) {
+        if (isMediaPackName(f.file_name)) return false;   // 媒体包不算存档源
         return /\.(json|gz)$/i.test(f.file_name) || /json|gzip/.test(f.mime_type || '');
       }).sort(function (a, b) { return new Date(b.created_at) - new Date(a.created_at); });
       var opts = '<option value="">— 选择存档文件 —</option>';
@@ -145,6 +244,8 @@
   window.arcSelectSource = function (path) {
     if (!path) {
       chatList = []; currentChat = ''; data = null;
+      currentPath = ''; MEDIA_BASE = '';
+      MEDIA_INDEX = null; MEDIA_SHARDS = {}; MEDIA_SHARD_PENDING = {};
       var list = byId('arc-room-list'); if (list) list.innerHTML = '<div class="arc-empty">先选一个存档文件</div>';
       var box = byId('arc-messages'); if (box) box.innerHTML = '<div class="arc-empty">从左侧选择会话</div>';
       var head = byId('arc-main-head'); if (head) head.innerHTML = '<span>微信消息存档</span>';
@@ -173,6 +274,9 @@
   }
 
   async function selectSource(path) {
+    currentPath = path;
+    MEDIA_BASE = dirOf(path);
+    MEDIA_INDEX = null; MEDIA_SHARDS = {}; MEDIA_SHARD_PENDING = {};
     var list = byId('arc-room-list');
     if (list) list.innerHTML = '<div class="arc-loading">正在读取存档…</div>';
     try {
@@ -193,6 +297,7 @@
       data = json;
       myWxid = json.wxid || '';
       parseJson(json);
+      loadMediaIndex();      // 媒体包是可选的：失败不影响阅读
     } catch (e) {
       if (list) list.innerHTML = '<div class="arc-empty">读取失败：' + esc(e && e.message || '请重试') + '</div>';
     }
@@ -273,11 +378,73 @@
   function mediaTag(icon, label) {
     return '<div class="arc-msg-media"><span class="arc-media-tag">' + icon + ' ' + label + '</span></div>';
   }
-  // 动画表情：cdnurl 多为公开 CDN（http→https），直接显示
+  // 图片消息：优先本地媒体包，退回 CDN，再退回占位文字
+  function renderImage(m) {
+    var doc = parseXmlSafe(String(m && m.content || ''));
+    var img = doc && doc.querySelector('img');
+    var md5 = (img && img.getAttribute('md5')) || String((m && m.md5) || '');
+    var cdn = img ? httpsify(img.getAttribute('cdnmidimgurl') || img.getAttribute('cdnthumburl') || '') : '';
+    if (!md5 && !cdn) return mediaTag('🖼', '图片');
+    return '<div class="arc-msg-media"><span class="arc-media-tag">🖼 图片</span>' +
+      '<img class="arc-media-img" alt="图片" loading="lazy" style="display:none"' +
+      ' data-arc-md5="' + esc(md5) + '" data-arc-cdn="' + esc(cdn) + '"' +
+      ' onload="window.arcMediaReady(this)" onerror="window.arcMediaFailed(this)"></div>';
+  }
+  // 图片加载成功：显示图片、藏掉占位标签；失败：保持占位
+  window.arcMediaReady = function (img) {
+    img.style.display = '';
+    var tag = img.parentNode && img.parentNode.querySelector('.arc-media-tag');
+    if (tag) tag.style.display = 'none';
+  };
+  window.arcMediaFailed = function (img) {
+    img.style.display = 'none';
+    var tag = img.parentNode && img.parentNode.querySelector('.arc-media-tag');
+    if (tag) tag.style.display = '';
+  };
+  // 渲染后异步把本地媒体贴上去（不阻塞聊天区渲染）
+  function hydrateMedia() {
+    var box = byId('arc-messages');
+    if (!box) return;
+    var imgs = box.querySelectorAll('img.arc-media-img[data-arc-md5]');
+    Array.prototype.forEach.call(imgs, function (img) {
+      if (img.getAttribute('data-arc-state')) return;
+      img.setAttribute('data-arc-state', 'loading');
+      loadMediaInto(img);
+    });
+  }
+  async function loadMediaInto(img) {
+    var md5 = img.getAttribute('data-arc-md5') || '';
+    var cdn = img.getAttribute('data-arc-cdn') || '';
+    var src = '';
+    var entry = mediaEntry(md5);
+    if (entry) {
+      var mime = mimeOfExt(entry.e);
+      if (mime) {                       // wxgf 之类不是可直接显示的图片
+        try {
+          var shard = await loadShard(entry.p);
+          var rec = shard && shard[md5];
+          if (rec && rec.d) src = 'data:' + mime + ';base64,' + rec.d;
+        } catch (e) { src = ''; }
+      }
+    }
+    if (!src) src = cdn;                // 本地没有就用 CDN
+    if (!src) { img.setAttribute('data-arc-state', 'none'); return; }
+    img.setAttribute('data-arc-state', 'done');
+    img.src = src;
+  }
+  // 动画表情：cdnurl 多为公开 CDN（http→https），直接显示（本地媒体包优先）
   function renderSticker(xml) {
     var doc = parseXmlSafe(xml);
     var e = doc && doc.querySelector('emoji');
     var u = e ? (e.getAttribute('cdnurl') || e.getAttribute('thumburl') || '') : '';
+    var md5 = e ? (e.getAttribute('md5') || '') : '';
+    var ext = mediaExt(md5);
+    if (md5 && ext && mimeOfExt(ext)) {
+      return '<div class="arc-msg-media"><span class="arc-media-tag">😀 表情</span>' +
+        '<img class="arc-sticker arc-media-img" alt="表情" loading="lazy" style="display:none"' +
+        ' data-arc-md5="' + esc(md5) + '" data-arc-cdn="' + esc(u) + '"' +
+        ' onload="window.arcMediaReady(this)" onerror="window.arcMediaFailed(this)"></div>';
+    }
     u = httpsify(u);
     if (!u || u.indexOf('https://') !== 0) return mediaTag('😀', '表情');
     return '<img class="arc-sticker" src="' + esc(u) + '" alt="表情" loading="lazy" ' +
@@ -368,7 +535,7 @@
       }
       var mine = isMe(sender, m.sender_id);
       var body = '';
-      if (isImage(m)) body = mediaTag('🖼', '图片');
+      if (isImage(m)) body = renderImage(m);
       else if (isVoice(m)) body = mediaTag('🎙', '语音');
       else if (isVideo(m)) body = mediaTag('🎬', '视频');
       else if (isSticker(m)) body = renderSticker(String(m.content || ''));
@@ -390,41 +557,59 @@
         '</div>';
     });
     box.innerHTML = html;
+    hydrateMedia();
     box.scrollTop = box.scrollHeight;
   }
 
   /* ---------------- 上传微信导出 JSON ---------------- */
   window.arcUploadTrigger = function () { var el = byId('arc-file-input'); if (el) el.click(); };
+  function isMediaPackName(name) {
+    var n = String(name || '').toLowerCase();
+    return /media_index\.json$/.test(n) || /media_shard_\d+\.json\.gz$/.test(n);
+  }
+  function mimeOfName(name) {
+    var n = String(name || '').toLowerCase();
+    if (/\.gz$/.test(n)) return 'application/gzip';
+    if (/\.json$/.test(n)) return 'application/json';
+    return 'application/octet-stream';
+  }
   window.arcOnUpload = async function (input) {
-    var f = input.files && input.files[0];
+    var files = input.files ? Array.prototype.slice.call(input.files) : [];
     input.value = '';
-    if (!f) return;
-    if (f.size > 50 * 1024 * 1024) { showToast('文件超过 50MB', 'error'); return; }
+    if (!files.length) return;
+    var tooBig = files.filter(function (x) { return x.size > 50 * 1024 * 1024; });
+    if (tooBig.length) { showToast('「' + tooBig[0].name + '」超过 50MB', 'error'); return; }
+    var uploadedArchive = '';
     try {
-      // 先校验是不是合法 JSON
-      var text = await f.text();
-      var parsed = JSON.parse(text);
-      if (!parsed.messages || !Array.isArray(parsed.messages)) throw new Error('不是微信导出 JSON（缺少 messages）');
-      showToast('JSON 校验通过，正在上传…');
-      // 复用 drive 的上传通道
-      var safe = f.name.replace(/[^a-zA-Z0-9\u4e00-\u9fff._-]/g, '_');
-      var r = await act('drive-upload', { filename: safe, size: f.size });
-      if (!r || !r.upload_url) throw new Error('上传通道不可用');
-      var storage = (typeof SUPABASE_URL !== 'undefined' ? SUPABASE_URL : '') + '/storage/v1';
-      var put = await fetch(storage + r.upload_url, {
-        method: 'PUT',
-        headers: {
-          apikey: typeof SUPABASE_ANON_KEY !== 'undefined' ? SUPABASE_ANON_KEY : '',
-          Authorization: 'Bearer ' + (typeof SUPABASE_ANON_KEY !== 'undefined' ? SUPABASE_ANON_KEY : ''),
-          'Content-Type': 'application/json'
-        },
-        body: f
-      });
-      if (!put.ok) throw new Error('上传失败 (HTTP ' + put.status + ')');
-      await act('drive-commit', { path: r.path, file_name: f.name, file_size: f.size, mime_type: 'application/json', shard: r.shard || 'main' });
-      showToast('上传成功，正在载入…');
+      for (var i = 0; i < files.length; i++) {
+        var f = files[i];
+        // 只有明文存档 JSON 才做结构校验；媒体包（索引/分片）与 .gz 存档不校验
+        if (!isMediaPackName(f.name) && /\.json$/i.test(f.name)) {
+          var text = await f.text();
+          var parsed = JSON.parse(text);
+          if (!parsed.messages || !Array.isArray(parsed.messages)) throw new Error('「' + f.name + '」不是微信导出 JSON（缺少 messages）');
+        }
+        // 复用 drive 的上传通道
+        var safe = f.name.replace(/[^a-zA-Z0-9\u4e00-\u9fff._-]/g, '_');
+        var r = await act('drive-upload', { filename: safe, size: f.size });
+        if (!r || !r.upload_url) throw new Error('上传通道不可用');
+        var storage = (typeof SUPABASE_URL !== 'undefined' ? SUPABASE_URL : '') + '/storage/v1';
+        var put = await fetch(storage + r.upload_url, {
+          method: 'PUT',
+          headers: {
+            apikey: typeof SUPABASE_ANON_KEY !== 'undefined' ? SUPABASE_ANON_KEY : '',
+            Authorization: 'Bearer ' + (typeof SUPABASE_ANON_KEY !== 'undefined' ? SUPABASE_ANON_KEY : ''),
+            'Content-Type': mimeOfName(f.name)
+          },
+          body: f
+        });
+        if (!put.ok) throw new Error('上传失败 (HTTP ' + put.status + ')');
+        await act('drive-commit', { path: r.path, file_name: f.name, file_size: f.size, mime_type: mimeOfName(f.name), shard: r.shard || 'main' });
+        if (!isMediaPackName(f.name) && (/\.json$/i.test(f.name) || /\.gz$/i.test(f.name))) uploadedArchive = r.path;
+      }
+      showToast('上传完成，正在载入…');
       await refreshSources();
-      var sel = byId('arc-source-select'); if (sel) { sel.value = r.path; selectSource(r.path); }
+      if (uploadedArchive) { var sel = byId('arc-source-select'); if (sel) sel.value = uploadedArchive; selectSource(uploadedArchive); }
     } catch (e) {
       showToast('导入失败：' + (e && e.message ? e.message : '请重试'), 'error');
     }
