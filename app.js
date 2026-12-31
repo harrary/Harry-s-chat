@@ -384,7 +384,7 @@
         const a = document.getElementById('mrv-ssbs-download');
         if (!a) return;
         if (isNativeApp) { a.style.display = 'none'; return; }
-        a.href = 'https://harry-s-chat.pages.dev/ssbs-net.apk?v=7';
+        a.href = 'https://harry-s-chat.pages.dev/ssbs-net.apk?v=8';
         a.addEventListener('click', () => {
             showToast('正在下载校园网上网工具，请等待1-2分钟', 'info', 4000);
         });
